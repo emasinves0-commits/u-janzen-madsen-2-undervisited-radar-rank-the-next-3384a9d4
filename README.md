@@ -1,27 +1,22 @@
-# Undervisited Radar Forecaster
+# Undervisited Radar — Rank the Next Breakouts
+
+A mechanistic forecaster that ranks undervisited games by their chance of
+breaking out (reaching 100,000 visits) within the next 30 days.
+
+For each eligible game the model fits a log-linear trend to its daily
+visits, shrinks the slope toward the platform drift measured on
+established games, and blends the fitted level with the recent median.
+Growth is projected over an uncertain duration — a lognormal for growers,
+an exponential decay for the rest, mixed by a grower probability driven by
+trend strength, favorites ratio, and session length. Recent isolated
+spikes that have already collapsed are capped, young plateaus are damped,
+and flat well-observed games keep a small probability floor. Finally, a
+seeded Monte Carlo over week types (nothing, quiet, normal, viral),
+weighted by a drift-based posterior, chooses how many games to list, so
+quiet weeks return short or empty lists and viral weeks return long ones.
+
+Pure Python 3 standard library, deterministic, no dependencies.
 
 [![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/emasinves0-commits/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/emasinves0-commits/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-
-A mechanistic probabilistic forecaster that ranks under-25,000-visit games by
-their chance of passing 100,000 visits within 30 days.
-
-## How it works
-
-- Fits a log-linear trend to each game's nonzero daily visits and shrinks the
-  growth rate toward the platform drift estimated from established games.
-- Projects growth over a random duration drawn from a lognormal mixture whose
-  median depends on favorites share, session length, and trend significance;
-  launch growth is shrunk harder because two or three points are weak evidence.
-- Corrects one-day spikes with a 0.59/day decay projection and discounts
-  young high-level plateaus.
-- Converts the projected 30-day total into a breakout probability against the
-  visits still needed to reach 100,000.
-- Chooses the list length by Monte Carlo: breakout sets are sampled under a
-  week-kind posterior (nothing/quiet/normal/viral) inferred from platform
-  drift, and the length maximising expected test points wins — including the
-  empty list on nothing weeks.
-
-Pure Python standard library, deterministic (fixed seed), reads
-`$MAKEFUN_INPUT_DIR/*.in` and writes `$MAKEFUN_OUTPUT_DIR/*.out`.
