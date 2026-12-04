@@ -217,7 +217,7 @@ def choose_list_length(ranked_probs, drift, established_count):
         pc = clip(p, 0.001, 0.999)
         odds.append(pc / (1.0 - pc))
     rng = random.Random(12345)
-    sims_per_kind = 900
+    sims_per_kind = 1200
     samples = []
     for kind, (lo, hi) in WEEK_RANGES.items():
         weight = posterior[kind] / sims_per_kind
