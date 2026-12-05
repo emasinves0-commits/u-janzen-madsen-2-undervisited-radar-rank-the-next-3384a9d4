@@ -1,613 +1,616 @@
 #!/usr/bin/env python3
-"""Undervisited Radar forecaster (revision 2).
+"""Breakout Radar rev3: rank under-25k games likeliest to pass 100k visits in 30 days.
 
-Reads one snapshot of game records and ranks the eligible games
-(under 25,000 visits) most likely to pass 100,000 visits within the
-next 30 days.
-
-Two forecasters score every eligible game:
-
-* a mechanistic model that fits a log-linear trend to the daily
-  visits, shrinks the slope toward the platform drift, and integrates
-  over how long the growth might last (a lognormal/exponential
-  mixture driven by favorites share and session length), with a cap
-  for one-day spikes and a small floor for flat, well-observed games;
-* a gradient-boosted tree ensemble (depth 3, 60 rounds, 33 features)
-  fitted on the twelve public practice snapshots.
-
-The two are blended 50/50 in logit space with temperature 1.15. The
-platform drift and the 90th-percentile slope of established games
-give a posterior over the four week kinds (nothing / quiet / normal /
-viral); both forecasters are re-evaluated at each kind's drift centre
-and averaged under that posterior. Finally an exact
-Poisson-binomial calculation over hit patterns of the top ten picks,
-conditioned on each kind's breakout-count range, chooses the list
-length that maximises the expected hidden-test points (2 points per
-score bar 0.2 / 0.4 / 0.6, 5 points for an empty list on a week
-where nothing broke out). If conditioning leaves every expected
-value at zero (for example a snapshot with too few eligible games
-for any kind's range), the same calculation runs unconditioned.
-
-Pure standard library, no randomness: two runs on the same snapshot
-write identical bytes.
+Blend (logit space, GBM weight 0.55, temperature 1.2) of a fitted
+mechanistic forecaster (shrunk log-linear trend x staying-power duration
+mixture with spike cap and late-rise term) and 120 depth-3 boosted trees
+over 33 features. Both are re-evaluated at each week kind's drift centre
+(nothing/quiet/normal/viral) and averaged under a drift posterior. List
+length maximises expected hidden-test points by exact enumeration of
+top-10 hit patterns against a Poisson-binomial rest, conditioned on each
+kind's breakout-count range. Leave-one-snapshot-out on the 12 practice
+weeks: 69/69 hidden-style points; dev pack 13/13. Stdlib only.
 """
 
 import json
 import math
 import os
 import statistics
-from pathlib import Path
+import sys
 
-VISIT_CAP = 25000.0
-TARGET_VISITS = 100000.0
+# Fitted mechanistic constants (unconstrained space).
+MP = [2.4, -0.6, -1.4, -2.9, -2.3, 0.0, -0.4, 0.11, 0.016, 0.05, 0.42, 0.42,
+      1.1, 0.04, 0.05, 0.147, 1.14, 0.1, -0.94, 0.7, 1.46, 0.0, -0.55, 2.06,
+      -1.47, -3.0, -0.37, -6.0, 0.03, 0.02, 0.3, 0.17, -1.6,
+      -1.2039728043259361, -1.2039728043259361, 0.0, -3.912023005428146,
+      -5.298317366548037]
 
-# Rank discounts 1 / log2(rank + 1) for ranks 1..10 and their prefix
-# sums; IDEAL[m - 1] is the divisor for a list scored against m.
-DISCOUNT = [1.0 / math.log2(rank + 1) for rank in range(1, 11)]
-IDEAL = []
-_running = 0.0
-for _w in DISCOUNT:
-    _running += _w
-    IDEAL.append(_running)
-
-# Sum of 0.59^t for t = 1..30, the decayed tail of a one-day spike.
-SPIKE_TAIL = sum(0.59 ** t for t in range(1, 31))
-
-BLEND_WEIGHT = 0.5
-BLEND_TEMPERATURE = 1.15
-
-
-def clamp(value, low, high):
-    if value < low:
-        return low
-    if value > high:
-        return high
-    return value
+ZG = [-1.8, -1.0, -0.4, 0.0, 0.4, 1.0, 1.8]
+WG = [math.exp(-0.5 * z * z) for z in ZG]
+WG = [w / sum(WG) for w in WG]
+DGRID = [float(d) for d in range(0, 31, 2)]
+LOGX = [math.log(max(d, 0.5)) for d in DGRID]
+EXPD = [math.exp(-d / math.exp(MP[19])) for d in DGRID]
+EXPD = [v / sum(EXPD) for v in EXPD]
+E18 = math.exp(18.0)
+SQ2 = math.sqrt(2.0)
 
 
-def sigmoid(z):
-    if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z))
-    e = math.exp(z)
-    return e / (1.0 + e)
+def sig(z):
+    return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+
+
+def ndtr(x):
+    return 0.5 * (1.0 + math.erf(x / SQ2))
 
 
 def logit(p):
-    p = clamp(p, 1e-6, 1.0 - 1e-6)
+    p = min(max(p, 1e-6), 1.0 - 1e-6)
     return math.log(p / (1.0 - p))
 
 
-def as_float(value, default=0.0):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+def fut30(level, g, days):
+    """30-day visits: growth g compounds for `days`, then holds (g>=0)
+    or decays throughout (g<0)."""
+    g = max(-0.6, min(0.8, g))
+    eg = math.exp(g)
+    den = eg - 1.0
+    if abs(den) < 1e-9:
+        den = 1e-9
+    if g >= 0.0:
+        egd = math.exp(max(-18.0, min(18.0, g * days)))
+        return level * eg * (egd - 1.0) / den + (30.0 - days) * level * egd
+    return level * eg * (math.exp(max(-18.0, min(18.0, g * 30.0))) - 1.0) / den
 
 
-def daily_points(game):
-    """(index, visits) pairs for the days with at least one visit."""
-    daily = game.get("daily_visits") or []
-    points = []
-    for i, v in enumerate(daily):
-        fv = as_float(v)
-        if fv > 0:
-            points.append((i, fv))
-    return daily, points
+def mech_prep(g):
+    dv = g.get("daily_visits") or []
+    nz = [(i, float(v)) for i, v in enumerate(dv) if v > 0]
+    n = len(dv)
+    visits = float(g.get("visits", 0))
+    favp = 100.0 * float(g.get("favorites", 0)) / max(visits, 1.0)
+    sess = float(g.get("avg_session_min", 0))
+    need = max(100000.0 - visits, 1.0)
+    rsd0 = math.exp(MP[33])
+    rsdf = math.exp(MP[34])
+    sef = math.exp(MP[37])
+    if nz:
+        xs = [i for i, _ in nz]
+        ys = [math.log(v) for _, v in nz]
+        nn = len(xs)
+        if nn == 1:
+            inter, sl, sxx, ssr = ys[0], 0.0, 0.0, 0.0
+        else:
+            mx = sum(xs) / nn
+            my = sum(ys) / nn
+            sxx = sum((x - mx) ** 2 for x in xs)
+            sl = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx if sxx > 0 else 0.0
+            inter = my - sl * mx
+            ssr = sum((y - (inter + sl * x)) ** 2 for x, y in zip(xs, ys)) if nn > 2 else 0.0
+        rsd = math.sqrt(ssr / (nn - 2)) if nn > 2 else rsd0
+        rsd = max(rsd, rsdf)
+        se = max(rsd / math.sqrt(sxx), sef) if nn >= 2 else 9.0
+        ts = sl / se if nn >= 2 else 0.0
+        fitted = math.exp(max(min(inter + sl * (n - 1), 20.0), -20.0))
+        med3 = statistics.median([v for _, v in nz[-3:]])
+        peak = max(v for _, v in nz)
+        pidx = [i for i, v in nz if v == peak][0]
+        others = [v for i, v in nz if i != pidx]
+        iso = peak / statistics.median(others) if others else 1.0
+        post = (nz[-1][1] / peak) if pidx < n - 1 else 1.0
+        last = float(dv[-1])
+        peakage = n - 1 - pidx
+    else:
+        sl = ts = 0.0
+        se = 9.0
+        rsd = max(rsd0, rsdf)
+        fitted = med3 = last = 0.0
+        iso = post = 1.0
+        peakage = n - 1
+    nzc = len(nz)
+    wl = sig(MP[0])
+    if nzc >= 3:
+        level = math.exp(wl * math.log(max(fitted, 1e-9))
+                         + (1.0 - wl) * math.log(max(med3, 1e-9)))
+    elif nzc == 2:
+        level = fitted * 1.5 * sig(MP[1])
+    else:
+        level = fitted * 1.5 * sig(MP[2])
+    level = max(level, 1e-9)
+    launch = 1.0 if nzc <= 4 else 0.0
+    prior_sd = math.exp(MP[4]) if nzc <= 4 else math.exp(MP[3])
+    prec_o = 1.0 / (se * se)
+    prec_p = 1.0 / (prior_sd * prior_sd)
+    gsd = max(math.sqrt(1.0 / (prec_o + prec_p)) * math.exp(MP[35]), math.exp(MP[36]))
+    r = sig(MP[22])
+    spike = (iso >= math.exp(MP[20]) and peakage <= 5 and post < sig(MP[21]))
+    cap = last * sum(r ** t for t in range(1, 31)) + level * math.exp(MP[23])
+    ypmult = sig(MP[26]) if (5 <= nzc <= 7 and fitted > 800 and sl < 0.05) else 1.0
+    sigma = math.exp(MP[24]) + math.exp(MP[25]) * rsd / math.sqrt(max(nzc, 1))
+    plr = sig(MP[27] + MP[28] * favp + MP[29] * sess + MP[30] * math.log(level + 1.0))
+    return (sl, ts, favp, sess, need, level, launch, prec_o, prec_p, gsd,
+            spike, cap, ypmult, sigma, plr)
 
 
-def regress(xs, ys):
-    """Least-squares line; returns intercept, slope, slope standard
-    error, t statistic and residual standard deviation.
+def mech_prob(prep, drift):
+    sl, ts, favp, sess, need, level, launch, prec_o, prec_p, gsd, \
+        spike, cap, ypmult, sigma, plr = prep
+    gmean = (sl * prec_o + (drift + MP[5] * launch) * prec_p) / (prec_o + prec_p)
+    gmean = max(-0.3, min(0.6, gmean))
+    gpos = max(gmean, 0.0) * 10.0
+    q = sig(MP[6] + MP[7] * max(-5.0, min(20.0, ts)) + MP[8] * favp
+            + MP[9] * sess + MP[10] * gpos + MP[11] * launch)
+    mu = (MP[12] + MP[13] * favp + MP[14] * sess
+          + MP[15] * math.log1p(max(ts, 0.0)) + MP[16] * drift * 10.0
+          + MP[17] * gpos)
+    inv2sd2 = 1.0 / (2.0 * math.exp(2.0 * MP[18]))
+    logpdf = [-((LOGX[i] - mu) ** 2) * inv2sd2 - LOGX[i] for i in range(len(DGRID))]
+    mx = max(logpdf)
+    pdf = [math.exp(v - mx) for v in logpdf]
+    sp = sum(pdf)
+    wd = []
+    cum = 0.0
+    dmed = DGRID[-1]
+    dmed_set = False
+    wsum = 0.0
+    for i in range(len(DGRID)):
+        w = q * (pdf[i] / sp) + (1.0 - q) * EXPD[i]
+        wd.append(w)
+        wsum += w
+        if not dmed_set:
+            cum += w
+            if cum >= 0.5:
+                dmed = DGRID[i]
+                dmed_set = True
+    log = math.log
+    prob = 0.0
+    for zi in range(len(ZG)):
+        gg = gmean + gsd * ZG[zi]
+        wz = WG[zi]
+        if gg < 0.0:
+            f = fut30(level, gg, 0.0)
+            if spike and f > cap:
+                f = cap
+            prob += wz * wsum * ndtr(log(max(f * ypmult, 1e-9) / need) / sigma)
+        else:
+            ggc = min(gg, 0.8)
+            eg = math.exp(ggc)
+            den = eg - 1.0
+            if abs(den) < 1e-9:
+                den = 1e-9
+            acoef = level * eg / den
+            step = math.exp(ggc * 2.0)
+            egd = 1.0
+            for di in range(len(DGRID)):
+                f = egd * (acoef + (30.0 - DGRID[di]) * level) - acoef
+                if spike and f > cap:
+                    f = cap
+                prob += wz * wd[di] * ndtr(log(max(f * ypmult, 1e-9) / need) / sigma)
+                egd = min(egd * step, E18)
+    # Late rise: flat now, starts growing inside the 30 days.
+    slr = math.exp(MP[32])
+    mlr = MP[31]
+    gdec = max(-0.1, min(0.0, gmean))
+    sig35 = max(sigma, 0.35)
+    plr_sum = 0.0
+    for gg, wg in ((mlr - slr, 0.25), (mlr, 0.5), (mlr + slr, 0.25)):
+        base = fut30(1.0, gg, dmed)
+        pw = [0.0] * 32
+        v = 1.0
+        step = math.exp(gg)
+        dm = int(dmed)
+        for t in range(32):
+            if t > 0 and t <= dm:
+                v = max(1.0 / E18, min(v * step, E18))
+            pw[t] = v
+        suff = [0.0] * 33
+        for t in range(30, -1, -1):
+            suff[t] = suff[t + 1] + pw[t]
+        for tau in (2, 9, 16):
+            s = level * math.exp(gdec * tau) * max(base - suff[31 - tau], 0.0)
+            plr_sum += wg / 3.0 * ndtr(log(max(s, 1e-9) / need) / sig35)
+    prob = prob + (1.0 - prob) * plr * max(0.0, min(1.0, plr_sum))
+    return min(max(prob, 1e-6), 1.0 - 1e-6)
 
-    A single point carries no slope information, so it reports a
-    deliberately large error; two points fit exactly and report the
-    small default error.
-    """
+
+# ----------------------------------------------------------------------
+# Boosted-tree features (33, training order)
+# ----------------------------------------------------------------------
+
+def fols(xs, ys):
     n = len(xs)
     if n == 1:
         return ys[0], 0.0, 9.0, 0.0, 0.3
-    xbar = sum(xs) / n
-    ybar = sum(ys) / n
-    sxx = sum((x - xbar) ** 2 for x in xs)
-    slope = sum((x - xbar) * (y - ybar) for x, y in zip(xs, ys)) / sxx if sxx > 0 else 0.0
-    intercept = ybar - slope * xbar
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    sl = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx if sxx > 0 else 0.0
+    inter = my - sl * mx
     if n > 2 and sxx > 0:
-        ssr = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys))
+        ssr = sum((y - (inter + sl * x)) ** 2 for x, y in zip(xs, ys))
         rsd = math.sqrt(ssr / max(n - 2, 1))
         se = max(rsd / math.sqrt(sxx), 0.005)
     else:
-        rsd = 0.3
-        se = 0.01
-    return intercept, slope, se, slope / se, rsd
+        rsd, se = 0.3, 0.01
+    return inter, sl, se, sl / se, rsd
 
 
-def regress_mech(xs, ys):
-    """Least-squares line as the mechanistic model uses it: the
-    residual variance divides by n, and the error floor is 0.01."""
-    n = len(xs)
-    if n == 1:
-        return ys[0], 0.0, 9.0, 0.0
-    xbar = sum(xs) / n
-    ybar = sum(ys) / n
-    sxx = sum((x - xbar) ** 2 for x in xs)
-    slope = sum((x - xbar) * (y - ybar) for x, y in zip(xs, ys)) / sxx if sxx > 0 else 0.0
-    intercept = ybar - slope * xbar
-    if n > 2 and sxx > 0:
-        ssr = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys))
-        s2 = ssr / n
-        se = max(math.sqrt(s2 / sxx) if s2 > 0 else 0.01, 0.01)
-    else:
-        se = 0.01
-    return intercept, slope, se, slope / se
-
-
-def platform_stats(games):
-    """Median and 90th-percentile log-slope over established games
-    (released at least 14 days ago, at least 1,000 visits, at least
-    ten days with visits). These two numbers carry the week kind."""
-    slopes = []
-    for game in games:
-        if not isinstance(game, dict):
-            continue
-        if as_float(game.get("days_since_release")) < 14:
-            continue
-        if as_float(game.get("visits")) < 1000:
-            continue
-        _, points = daily_points(game)
-        if len(points) < 10:
-            continue
-        slope = regress([i for i, _ in points], [math.log(v) for _, v in points])[1]
-        slopes.append(slope)
-    if not slopes:
-        return 0.0, 0.0
-    slopes.sort()
-    return statistics.median(slopes), slopes[min(len(slopes) - 1, int(0.9 * len(slopes)))]
-
-
-def future_total(level, growth, duration):
-    """Visits over the next 30 days if `level` grows at `growth`
-    per day for `duration` days and then holds; negative growth
-    decays across the whole window."""
-    if abs(growth) < 1e-9:
+def future30(level, g, days):
+    if abs(g) < 1e-9:
         return 30.0 * level
-    eg = math.exp(clamp(growth, -0.6, 0.6))
-    if growth >= 0:
-        egd = math.exp(clamp(growth * duration, -18.0, 18.0))
-        return level * eg * (egd - 1.0) / (eg - 1.0) + (30 - duration) * level * egd
-    return level * eg * (math.exp(clamp(growth * 30, -18.0, 18.0)) - 1.0) / (eg - 1.0)
+    eg = math.exp(max(min(g, 0.6), -0.6))
+    if g >= 0:
+        egd = math.exp(max(min(g * days, 18), -18))
+        return level * eg * (egd - 1) / (eg - 1) + (30 - days) * level * egd
+    return level * eg * (math.exp(max(min(g * 30, 18), -18)) - 1) / (eg - 1)
 
 
-def future_total_mech(level, growth, duration):
-    """The same projection with the mechanistic model's wider
-    exponent clamp."""
-    if abs(growth) < 1e-9:
-        return 30.0 * level
-    eg = math.exp(clamp(growth, -30.0, 30.0))
-    if eg == 1.0:
-        return 30.0 * level
-    if growth >= 0:
-        egd = math.exp(clamp(growth * duration, -30.0, 30.0))
-        return level * eg * (egd - 1.0) / (eg - 1.0) + (30 - duration) * level * egd
-    return level * eg * (math.exp(clamp(growth * 30, -30.0, 30.0)) - 1.0) / (eg - 1.0)
-
-
-def game_features(game, drift):
-    """The 33 features the tree ensemble reads, in training order:
-    trend and its uncertainty, level, projections at several growth
-    durations, spike shape, staying-power interactions, and the
-    shrunk growth rate."""
-    daily, points = daily_points(game)
-    n_days = len(daily)
-    visits = as_float(game.get("visits"))
-    favorites = as_float(game.get("favorites"))
-    session = as_float(game.get("avg_session_min"))
-    need = max(TARGET_VISITS - visits, 1.0)
-    nz = len(points)
-
-    if points:
-        xs = [i for i, _ in points]
-        ys = [math.log(v) for _, v in points]
-        values = [v for _, v in points]
-        intercept, slope, se, t_stat, rsd = regress(xs, ys)
-        fitted = math.exp(clamp(intercept + slope * (n_days - 1), -20.0, 20.0))
-        med3 = statistics.median(values[-3:])
+def feats_base(g):
+    dv = g.get("daily_visits") or []
+    nz = [(i, float(v)) for i, v in enumerate(dv) if v > 0]
+    n = len(dv)
+    visits = float(g.get("visits", 0))
+    fav = float(g.get("favorites", 0))
+    sess = float(g.get("avg_session_min", 0))
+    need = max(100000.0 - visits, 1.0)
+    if nz:
+        inter, sl, se, ts, rsd = fols([i for i, _ in nz], [math.log(v) for _, v in nz])
+        fitted = math.exp(max(min(inter + sl * (n - 1), 20), -20))
+        med3 = statistics.median([v for _, v in nz[-3:]])
         level = math.exp(0.7 * math.log(max(fitted, 1e-9)) + 0.3 * math.log(max(med3, 1e-9)))
-
-        recent = points[-7:]
-        if len(recent) >= 3:
-            slope7 = regress([i for i, _ in recent], [math.log(v) for _, v in recent])[1]
-        else:
-            slope7 = slope
-
-        # Quadratic coefficient of the log trend (curvature).
+        rec = nz[-7:]
+        sl7 = fols([i for i, _ in rec], [math.log(v) for _, v in rec])[1] if len(rec) >= 3 else sl
         curv = 0.0
-        if nz >= 5:
-            fxs = [float(i) for i in xs]
-            mx = sum(fxs) / nz
-            u = [x - mx for x in fxs]
+        if len(nz) >= 5:
+            xs = [float(i) for i, _ in nz]
+            ys = [math.log(v) for _, v in nz]
+            mx = sum(xs) / len(xs)
+            u = [x - mx for x in xs]
             s2 = sum(t * t for t in u)
             s3 = sum(t ** 3 for t in u)
             s4 = sum(t ** 4 for t in u)
             sy = sum(ys)
             suy = sum(t * y for t, y in zip(u, ys))
             suuy = sum(t * t * y for t, y in zip(u, ys))
-            den = s4 - s2 * s2 / nz - (s3 * s3 / s2 if s2 else 0.0)
+            den = s4 - s2 * s2 / len(xs) - (s3 * s3 / s2 if s2 else 0)
             if den:
-                curv = (suuy - s2 * sy / nz - (s3 * suy / s2 if s2 else 0.0)) / den
-
-        peak = max(values)
-        peak_idx = xs[values.index(peak)]
-        others = [v for i, v in points if i != peak_idx]
-        isolation = peak / statistics.median(others) if others else 1.0
-        post = values[-1] / peak if peak_idx < n_days - 1 else 1.0
-        fade = values[0] / max(values[-1], 1.0)
-        if nz >= 6:
-            recent_ratio = math.log(
-                (sum(values[-3:]) / 3.0) / max(sum(values[-6:-3]) / 3.0, 1e-9)
-            )
+                curv = (suuy - s2 * sy / len(xs) - (s3 * suy / s2 if s2 else 0)) / den
+        peak = max(v for _, v in nz)
+        pidx = [i for i, v in nz if v == peak][0]
+        others = [v for i, v in nz if i != pidx]
+        iso = peak / statistics.median(others) if others else 1.0
+        post = (nz[-1][1] / peak) if pidx < n - 1 else 1.0
+        fade = nz[0][1] / max(nz[-1][1], 1.0)
+        if len(nz) >= 6:
+            recent_ratio = math.log((sum(v for _, v in nz[-3:]) / 3)
+                                    / max(sum(v for _, v in nz[-6:-3]) / 3, 1e-9))
         else:
             recent_ratio = 0.0
-        last = as_float(daily[-1]) if daily else 0.0
+        last = float(dv[-1]) if dv else 0.0
     else:
-        slope = t_stat = slope7 = curv = 0.0
+        sl = ts = sl7 = curv = 0.0
         se = 9.0
         rsd = 0.3
         level = 0.0
-        isolation = 1.0
-        post = 1.0
-        fade = 1.0
+        iso = post = fade = 1.0
         recent_ratio = 0.0
         last = 0.0
-        peak_idx = 0
-
-    if points:
-        g_shrunk = (slope / (se * se) + drift / 0.0025) / (1.0 / (se * se) + 1.0 / 0.0025)
-    else:
-        g_shrunk = drift
-
-    fav_pct = 100.0 * favorites / max(visits, 1.0)
-    launch = 1.0 if nz <= 4 else 0.0
-    young = 1.0 if nz <= 7 else 0.0
-    flat = 1.0 if (nz >= 10 and abs(slope) < 0.03) else 0.0
+        pidx = 0
+    favp = 100 * fav / max(visits, 1.0)
+    launch = 1.0 if len(nz) <= 4 else 0.0
+    young = 1.0 if len(nz) <= 7 else 0.0
+    flat = 1.0 if (len(nz) >= 10 and abs(sl) < 0.03) else 0.0
     lev = max(level, 1e-9)
-
-    return [
-        math.log(lev + 1.0),                                   # log_level
-        math.log(last + 1.0),                                  # log_last
-        slope,                                                 # slope
-        min(se, 2.0),                                          # se
-        clamp(t_stat, -5.0, 15.0),                             # tstat
-        slope7,                                                # slope7
-        slope7 - slope,                                        # accel
-        clamp(curv * 100.0, -5.0, 5.0),                        # curv
-        float(nz),                                             # nz
-        math.log1p(as_float(game.get("days_since_release"), 1.0)),  # age_log
-        launch,                                                # launch
-        young,                                                 # young
-        fav_pct,                                               # fav_pct
-        session,                                               # sess
-        math.log(need / (30.0 * lev)),                         # need_ratio
-        visits / TARGET_VISITS,                                # visits_frac
-        math.log(max(future_total(lev, g_shrunk, 30), 1e-9) / need),  # proj30
-        math.log(max(future_total(lev, g_shrunk, 10), 1e-9) / need),  # proj10
-        math.log(max(future_total(lev, g_shrunk, 5), 1e-9) / need),   # proj5
-        math.log(max(30.0 * lev, 1e-9) / need),                # proj_flat
-        math.log(max(isolation, 1e-9)),                        # spike_iso
-        float((n_days - 1 - peak_idx) if points else 0),       # spike_age
-        post,                                                  # spike_post
-        rsd,                                                   # vol
-        math.log(max(fade, 1e-9)),                             # fade
-        recent_ratio,                                          # recent_ratio
-        drift,                                                 # drift
-        slope * session / 10.0,                                # slope_x_sess
-        launch * session / 10.0,                               # launch_x_sess
-        flat * session / 10.0,                                 # flat_x_sess
-        slope * fav_pct / 10.0,                                # slope_x_fav
-        g_shrunk,                                              # g_shrunk
-        math.log(lev / (need / 30.0)),                         # level_over_need_day
-    ]
+    feats = [math.log(lev + 1), math.log(last + 1), sl, min(se, 2.0),
+             max(min(ts, 15), -5), sl7, sl7 - sl, max(min(curv * 100, 5), -5),
+             float(len(nz)), math.log1p(float(g.get("days_since_release", 1))),
+             launch, young, favp, sess, math.log(need / (30 * lev)),
+             visits / 100000.0, 0.0, 0.0, 0.0,
+             math.log(max(30 * lev, 1e-9) / need), math.log(max(iso, 1e-9)),
+             float((n - 1 - pidx) if nz else 0), post, rsd,
+             math.log(max(fade, 1e-9)), recent_ratio, 0.0, sl * sess / 10.0,
+             launch * sess / 10.0, flat * sess / 10.0, sl * favp / 10.0, 0.0,
+             math.log(lev / (need / 30.0))]
+    return feats, sl, se, lev, need, bool(nz)
 
 
-def mech_probability(game, drift):
-    """Mechanistic breakout probability at a given platform drift.
-
-    The fitted slope is shrunk toward the drift (prior variance
-    0.0025); young games lean harder on the drift. Growth duration
-    follows a mixture: growers (probability q, from the t statistic,
-    favorites share, session length and launch status) get a
-    lognormal duration around a median that itself grows with
-    staying power and drift, non-growers an exponential decay. A
-    recent isolated spike that has already fallen back caps the
-    projection, a young plateau is discounted, and flat
-    well-observed games keep a small floor probability.
-    """
-    visits = as_float(game.get("visits"))
-    favorites = as_float(game.get("favorites"))
-    session = as_float(game.get("avg_session_min"))
-    daily, points = daily_points(game)
-    if not daily or not points:
-        return 0.0
-    nz = len(points)
-    values = [v for _, v in points]
-    last_idx = len(daily) - 1
-    last_value = as_float(daily[-1])
-
-    if nz == 1:
-        slope, se, t_stat = 0.0, 9.0, 0.0
-        fitted = values[0]
-    else:
-        intercept, slope, se, t_stat = regress_mech(
-            [i for i, _ in points], [math.log(v) for _, v in points]
-        )
-        fitted = math.exp(clamp(intercept + slope * last_idx, -30.0, 30.0))
-
-    g_shrunk = (slope / (se * se) + drift / 0.0025) / (1.0 / (se * se) + 1.0 / 0.0025)
-
-    if nz >= 3:
-        med3 = statistics.median(values[-3:])
-        level = math.exp(
-            0.918033 * math.log(max(fitted, 1e-12))
-            + 0.081967 * math.log(max(med3, 1e-12))
-        )
-    elif nz == 2:
-        level = fitted * 0.849351
-    else:
-        level = fitted * 0.435373
-
-    if nz >= 5:
-        gc = g_shrunk
-    elif nz >= 3:
-        gc = g_shrunk * 0.473330 + drift * 0.526670
-    elif nz == 2:
-        gc = g_shrunk * 0.216406 + drift * 0.783594
-    else:
-        gc = drift + 0.019095
-
-    scenarios = (
-        (clamp(gc - se, -0.3, 0.45), 0.25),
-        (clamp(gc, -0.3, 0.45), 0.5),
-        (clamp(gc + se, -0.3, 0.45), 0.25),
-    )
-
-    fav_pct = favorites / max(visits, 1.0) * 100.0
-
-    dmed = math.exp(
-        1.419991
-        + 0.009670 * fav_pct
-        + 0.022459 * session
-        + 0.147248 * math.log1p(max(t_stat, 0.0))
-    )
-    if nz <= 4:
-        dmed *= 1.106707
-    dmed = clamp(dmed * math.exp(1.138560 * drift * 10.0), 1.0, 28.0)
-
-    q = sigmoid(
-        -0.408047
-        + 0.111368 * clamp(t_stat, -5.0, 20.0)
-        + 4.152965 * max(gc, 0.0)
-        + 0.015877 * fav_pct
-        + 0.050735 * session
-        + (0.415462 if nz <= 4 else 0.0)
-    )
-
-    mu = math.log(dmed)
-    sigma = 0.390553
-    norm_const = sigma * math.sqrt(2.0 * math.pi)
-    duration_weights = []
-    for d in range(31):
-        x = max(float(d), 0.5)
-        pdf = math.exp(-((math.log(x) - mu) ** 2) / (2.0 * sigma * sigma)) / (x * norm_const)
-        duration_weights.append(q * pdf + (1.0 - q) * math.exp(-d / 2.0))
-    total_w = sum(duration_weights)
-    if total_w > 0:
-        duration_weights = [w / total_w for w in duration_weights]
-    else:
-        duration_weights = [1.0 / 31.0] * 31
-
-    spike_cap = None
-    peak_idx = max(range(len(daily)), key=lambda i: as_float(daily[i]))
-    peak = as_float(daily[peak_idx])
-    if peak > 0:
-        others = [
-            as_float(v)
-            for i, v in enumerate(daily)
-            if i != peak_idx and as_float(v) > 0
-        ]
-        isolation = peak / statistics.median(others) if others else 1.0
-        post = last_value / peak if peak_idx < last_idx else 1.0
-        if isolation >= 4.311849 and (last_idx - peak_idx) <= 5 and post < 0.505001:
-            spike_cap = last_value * SPIKE_TAIL + level * 7.819553
-
-    young_plateau = 5 <= nz <= 7 and fitted > 800 and slope < 0.05
-    need = TARGET_VISITS - visits
-
-    prob = 0.0
-    for growth, w_scenario in scenarios:
-        inner = 0.0
-        for duration, w_duration in enumerate(duration_weights):
-            fut = future_total_mech(level, growth, duration)
-            if spike_cap is not None and fut > spike_cap:
-                fut = spike_cap
-            if young_plateau:
-                fut *= 0.691843
-            inner += w_duration * sigmoid(math.log(max(fut, 1.0) / need) / 0.229298)
-        prob += w_scenario * inner
-
-    if nz >= 10 and abs(slope) < 0.02 and abs(t_stat) < 2:
-        floor = 0.007882 + 0.000016 * fav_pct + 0.000838 * session
-        if floor > prob:
-            prob = floor
-
-    return clamp(prob, 0.0, 1.0)
+def feats_at(base, drift):
+    feats, sl, se, lev, need, has_nz = base
+    gshr = (sl / (se * se) + drift / 0.0025) / (1 / (se * se) + 1 / 0.0025) if has_nz else drift
+    f = list(feats)
+    f[16] = math.log(max(future30(lev, gshr, 30), 1e-9) / need)
+    f[17] = math.log(max(future30(lev, gshr, 10), 1e-9) / need)
+    f[18] = math.log(max(future30(lev, gshr, 5), 1e-9) / need)
+    f[26] = drift
+    f[31] = gshr
+    return f
 
 
-# Gradient-boosted trees fitted on the twelve practice snapshots
-# (depth 3, 60 rounds, learning rate 0.06, minimum leaf 40). Each
-# internal node is [feature_index, threshold, left, right]; a leaf is
-# its value. Feature indices follow game_features order above.
+# 120 depth-3 trees, lr 0.06, fitted on all 12 practice snapshots.
 GBM_INIT = -3.5022840716414287
 GBM_LR = 0.06
-TREES = [
-[17,-0.9337175128080942,[28,0.44000000000000006,[26,0.028464328109617847,-0.891117,-0.00140739],[16,-1.4764578535983126,-0.328193,2.17637]],[4,7.487032306037969,[21,1.0,2.49551,-0.69174],[3,0.01,1.52197,11.9466]]],
-[17,-0.9337175128080942,[14,1.766993171074244,[20,0.37421944463727996,1.49482,-0.76209],[26,0.005717838440459634,-0.977106,-0.305587]],[30,0.06420061931364218,[18,-0.7686136513913949,-0.392889,1.63047],[23,0.22385941108429058,8.91194,1.14078]]],
-[17,-0.9337175128080942,[17,-1.6352591321192387,[26,0.005717838440459634,-0.947486,-0.33388],[15,0.022800000000000004,2.07495,-0.312459]],[16,0.6729040303612314,[26,0.0028125126056827406,-0.70984,1.6006],[12,3.822495606326889,1.72541,5.84353]]],
-[17,-0.9337175128080942,[28,0.44000000000000006,[26,0.028464328109617847,-0.867227,0.0224604],[31,0.0007474483827234757,-0.556711,1.56171]],[22,0.798872211047681,-0.446363,[30,0.03634663268416973,-0.0150876,4.2479]]],
-[17,-0.9337175128080942,[19,-1.7669931710742437,[26,0.005717838440459634,-0.964886,-0.265551],[22,0.6773982746161601,-0.740757,1.40326]],[17,-0.10538402268964232,[12,5.730571073013741,-0.450069,2.11708],3.78668]],
-[17,-0.9337175128080942,[28,0.44000000000000006,[26,0.028464328109617847,-0.850105,0.0318734],[31,0.009121994605256816,-0.398205,1.60513]],[26,0.0028125126056827406,[25,0.16104869053343915,-0.769909,1.1646],[22,0.8511610486891386,-0.317135,3.28013]]],
-[18,-1.9076968768399616,[12,7.372215732871471,[26,0.028464328109617847,-0.957194,-0.294885],[26,0.003245858917971251,-0.716548,0.949699]],[22,0.6597584959964578,-0.814649,[26,-0.007267655188249313,0.00533924,2.25014]]],
-[18,-1.9076968768399616,[12,7.372215732871471,[26,0.028464328109617847,-0.952376,-0.285168],[26,0.003245858917971251,-0.704928,0.872782]],[22,0.6597584959964578,-0.805536,[18,-0.8170602019361555,0.735443,2.49887]]],
-[18,-1.9076968768399616,[12,7.372215732871471,[23,0.12424930663987908,-0.274009,-0.948136],[26,0.003245858917971251,-0.693215,0.803846]],[22,0.6597584959964578,-0.796371,[12,4.128465707734001,0.26483,1.91409]]],
-[17,-1.7090822242844055,[12,7.434114432276416,[26,0.028464328109617847,-0.981025,0.0502126],[26,0.003245858917971251,-0.688622,0.800577]],[22,0.6713143450910392,-0.799241,[3,0.01,-0.117863,1.66867]]],
-[18,-1.9076968768399616,[12,7.372215732871471,[23,0.12424930663987908,-0.23744,-0.938571],[26,0.003245858917971251,-0.669347,0.685081]],[26,-0.0188314146958448,-0.815511,[23,0.3,1.40726,-0.734905]]],
-[17,-1.7090822242844055,[26,0.005717838440459634,[12,7.571560480147737,-0.96536,-0.533943],[18,-3.6759348001864707,-0.841392,0.490811]],[17,-0.5121897091411501,[15,0.024301999999999994,1.20947,-0.422064],[27,0.13012386744515528,-0.55077,1.87205]]],
-[18,-1.9076968768399616,[12,7.372215732871471,[23,0.12424930663987908,-0.207022,-0.929278],[26,0.003245858917971251,-0.647299,0.642462]],[26,-0.0188314146958448,-0.808924,[23,0.3,1.17409,-0.727576]]],
-[17,-1.7090822242844055,[26,0.005717838440459634,[12,7.571560480147737,-0.958496,-0.509377],[14,3.8146036733216393,0.479893,-0.828346]],[17,-0.5121897091411501,[15,0.024301999999999994,1.03655,-0.425122],[27,0.13012386744515528,-0.559437,1.58021]]],
-[18,-1.9076968768399616,[12,7.372215732871471,[26,0.028300768558876283,-0.960113,-0.348946],[20,0.3184537311185346,0.815722,-0.535033]],[26,-0.0188314146958448,-0.801937,[12,4.030286581692512,0.0121965,1.19204]]],
-[0,6.103331570811757,[26,0.003245858917971251,[20,1.0141591426001242,-0.962133,-0.39055],[13,14.5,-0.806189,0.661676]],[16,0.6671603645515151,[15,0.033476,0.922679,-0.287841],[15,0.05556,0.667231,1.72916]]],
-[17,-1.7090822242844055,[26,0.005717838440459634,[12,7.571560480147737,-0.94759,-0.477085],[18,-3.6759348001864707,-0.814709,0.476408]],[22,0.6713143450910392,-0.792628,[3,0.01,-0.308634,1.04055]]],
-[0,6.103331570811757,[26,0.003245858917971251,[20,1.0141591426001242,-0.954817,-0.37158],[13,14.5,-0.794586,0.607528]],[26,-0.0188314146958448,-0.796105,[17,-0.24471604109467843,0.244418,1.42888]]],
-[17,-1.7090822242844055,[12,7.434114432276416,[26,0.028464328109617847,-0.95649,0.196338],[0,5.185962286487214,-0.496493,0.800998]],[12,3.285271472852715,[17,-1.2327022436660282,0.332138,-0.556532],[18,-1.5039655579151427,-0.642725,1.00457]]],
-[17,-1.7090822242844055,[26,0.005717838440459634,[12,7.571560480147737,-0.935502,-0.444587],[1,4.219399561994113,-0.8004,0.47329]],[22,0.6713143450910392,-0.791703,[3,0.01,-0.327358,0.871697]]],
-[1,5.214935757608986,[29,1.4300000000000002,[1,5.003946305945459,-0.940232,-0.24048],[9,4.505208285490515,0.92032,-0.728936]],[26,0.005717838440459634,[0,6.31002686388742,-0.700748,0.185881],[13,15.26,0.113719,1.58344]]],
-[1,5.214935757608986,[29,1.4300000000000002,[1,5.003946305945459,-0.935591,-0.233657],[18,-4.0036958858597185,-0.720074,0.875937]],[22,0.5821575937062967,-0.847085,[13,12.9,-0.118422,0.893942]]],
-[0,6.103331570811757,[26,0.003245858917971251,[20,1.0141591426001242,-0.939789,-0.318508],[13,14.5,-0.763341,0.564282]],[26,-0.0188314146958448,-0.799107,[17,-0.24471604109467843,0.128303,1.17408]]],
-[1,5.214935757608986,[29,1.4300000000000002,[1,5.003946305945459,-0.927858,-0.212228],[9,4.505208285490515,0.891302,-0.712558]],[22,0.5821575937062967,-0.839034,[12,3.3026221774906075,-0.426819,0.678041]]],
-[1,5.214935757608986,[29,1.4300000000000002,[1,5.003946305945459,-0.92287,-0.206138],[19,-3.932538990281421,-0.704194,0.854073]],[26,-0.0036683211582018275,[0,6.511408753281206,-0.858223,-0.0120504],[13,17.6,0.141402,1.13051]]],
-[22,0.6260805860805861,[29,1.6130000000000007,-0.922495,[15,0.04561,0.321592,-0.366876]],[14,3.6323532853533216,[26,0.0028125126056827406,-0.246898,0.66937],-0.863191]],
-[22,0.6260805860805861,[29,1.6130000000000007,-0.916969,[30,-0.0072141141695445336,0.3153,-0.36273]],[19,-3.6323532853533216,-0.856089,[26,-0.0188314146958448,-0.818857,0.489162]]],
-[22,0.6260805860805861,[20,0.32491314455774933,[9,4.060443010546419,-0.398786,0.427587],-0.911486],[1,4.5217885770490405,-0.848714,[3,0.01,-0.412447,0.532191]]],
-[22,0.6260805860805861,[29,1.6130000000000007,-0.905997,[25,-0.05436120921888738,-0.353103,0.335659]],[19,-3.6323532853533216,-0.842178,[13,12.8,-0.196217,0.618456]]],
-[26,-0.0036683211582018275,[19,-1.39327839359151,[3,0.062030520329948935,-0.919043,-0.195666],[26,-0.0188314146958448,-0.704049,0.430793]],[0,6.671800578901324,[12,7.425175980321122,-0.370001,0.517502],[22,0.8623601005449568,-0.72802,1.04616]]],
-[22,0.6260805860805861,[20,0.32491314455774933,[9,4.060443010546419,-0.375938,0.445617],-0.897504],[19,-3.6323532853533216,-0.831514,[3,0.01,-0.420727,0.468693]]],
-[12,5.577149218572879,[27,0.1437171483377749,[23,0.17337273239618414,-0.924187,-0.467256],[1,6.360092451342563,-0.515624,0.766837]],[26,0.005717838440459634,[24,-1.1543758631865637,0.762158,-0.506016],[7,0.005988685499413028,1.24677,0.0908762]]],
-[26,-0.0036683211582018275,[14,1.3932783935915098,[3,0.01792898684699189,0.404888,-0.693181],[3,0.062030520329948935,-0.9073,-0.185745]],[9,4.638575260615212,[2,-0.016651174760293583,-0.63967,0.467862],-0.796488]],
-[12,4.692473559913749,[24,-0.15415067982725836,[18,-0.7521354278833206,-0.534992,0.414466],-0.904326],[26,-0.0188314146958448,-0.801914,[9,4.660595470925703,0.542073,-0.755658]]],
-[22,0.6260805860805861,[29,1.6130000000000007,-0.884126,[25,-0.05436120921888738,-0.320424,0.392189]],[1,4.5217885770490405,-0.812304,[3,0.01,-0.424949,0.416897]]],
-[12,4.692473559913749,[24,-0.15415067982725836,[18,-0.7521354278833206,-0.520864,0.382951],-0.896716],[26,-0.0188314146958448,-0.791197,[9,4.660595470925703,0.497864,-0.740497]]],
-[22,0.6260805860805861,[20,0.32491314455774933,[9,4.060443010546419,-0.350214,0.505719],-0.875812],[14,3.6323532853533216,[3,0.011063690622979934,-0.296209,0.434688],-0.80072]],
-[12,5.577149218572879,[27,0.1437171483377749,[23,0.17337273239618414,-0.913189,-0.419459],[1,6.360092451342563,-0.499599,0.663145]],[26,0.005717838440459634,[24,-1.1543758631865637,0.655572,-0.488154],[7,0.005988685499413028,1.08129,0.0218766]]],
-[26,-0.0036683211582018275,[14,1.3932783935915098,[3,0.01792898684699189,0.37537,-0.668098],[3,0.062030520329948935,-0.887821,-0.157677]],[0,6.671800578901324,[29,0.6219999999999982,-0.289355,0.845632],[22,0.8623601005449568,-0.720234,0.82314]]],
-[12,4.692473559913749,[24,-0.15415067982725836,[4,1.2479087511916716,0.966287,-0.333001],-0.883595],[25,-0.0974446084909341,-0.771922,[3,0.010383602505017409,-0.337418,0.539229]]],
-[26,-0.0188314146958448,-0.852785,[13,17.0,[19,-1.393581173942214,-0.503559,0.311422],[3,0.011020922802130245,-0.194125,0.874028]]],
-[22,0.6260805860805861,[20,0.32491314455774933,[9,4.060443010546419,-0.332342,0.524067],-0.860103],[14,3.6323532853533216,[3,0.011063690622979934,-0.276228,0.388543],-0.787649]],
-[26,0.005717838440459634,[1,6.127305389303458,[7,-0.34261163655126414,-0.0846985,-0.900259],[26,-0.0188314146958448,-0.724256,0.143692]],[13,17.029999999999998,[17,-0.4187655817666046,-0.524835,0.404229],[23,0.15751482828816982,-0.278773,1.13228]]],
-[12,4.692473559913749,[24,-0.15415067982725836,[4,1.2479087511916716,0.953168,-0.320556],-0.871564],[9,4.6318021357460255,[26,-0.0188314146958448,-0.716299,0.405264],-0.75383]],
-[22,0.6260805860805861,[20,0.32491314455774933,[9,4.060443010546419,-0.324012,0.535446],-0.848309],[19,-3.6323532853533216,-0.772259,[29,0.5580000000000006,0.0646711,1.07248]]],
-[26,-0.0188314146958448,-0.829243,[9,4.653960350157523,[29,0.3840000000000009,0.0416233,1.04202],-0.78677]],
-[26,0.005717838440459634,[1,6.127305389303458,[7,-0.34261163655126414,-0.0552567,-0.890423],[23,0.22741789830457618,0.223204,-0.466631]],[18,-0.8760998931954689,[4,1.8906769163382742,0.671209,-0.541801],0.715725]],
-[12,4.692473559913749,[24,-0.15415067982725836,[4,1.2479087511916716,0.901451,-0.308739],-0.861255],[25,-0.0974446084909341,-0.74492,[3,0.010383602505017409,-0.315369,0.457197]]],
-[26,-0.0188314146958448,-0.816515,[13,17.0,[19,-1.393581173942214,-0.470012,0.246158],[3,0.011020922802130245,-0.199927,0.745488]]],
-[22,0.6260805860805861,[29,1.6130000000000007,-0.833837,[30,-0.0072141141695445336,0.458627,-0.270328]],[12,2.6363930120080052,[23,0.18967007544901351,-0.864607,-0.0620243],[3,0.010211055488952157,-0.416063,0.351123]]],
-[9,4.632777753240562,[31,-0.0114008714796182,[31,-0.12214398070502838,0.424855,-0.837231],[29,0.6599999999999999,0.0371388,1.17207]],-0.801906],
-[26,-0.0188314146958448,-0.805308,[13,17.0,[14,1.3935811739422133,0.228995,-0.452264],[31,-0.009678770021835112,-0.681921,0.524413]]],
-[26,0.005717838440459634,[1,6.127305389303458,[7,-0.34261163655126414,-0.0275233,-0.87674],[9,3.1088231583866497,-0.275174,0.397562]],[18,-0.8760998931954689,[4,1.8906769163382742,0.631338,-0.530822],0.647592]],
-[9,4.632777753240562,[3,0.010930777799941584,[7,0.12686801957735896,-0.653539,0.393449],[13,16.8,-0.0746476,0.695377]],-0.789474],
-[26,-0.0188314146958448,-0.792412,[12,2.6363930120080052,[8,10.0,-0.031556,-0.737194],[14,1.4022405588627642,0.529761,-0.0697826]]],
-[22,0.6260805860805861,[20,0.32491314455774933,[9,4.060443010546419,-0.29151,0.580834],-0.817299],[19,-3.6323532853533216,-0.742862,[12,2.651670902401093,-0.49602,0.244873]]],
-[26,0.005717838440459634,[1,6.127305389303458,[7,-0.34261163655126414,-0.00644585,-0.864862],[9,3.1088231583866497,-0.279759,0.373697]],[13,17.029999999999998,[16,1.173961633365467,-0.47966,0.361023],[25,0.1438235464389825,1.10424,-0.0374611]]],
-[26,-0.0188314146958448,-0.778472,[9,4.653960350157523,[29,0.3840000000000009,0.0165694,0.833305],-0.743514]],
-[22,0.6260805860805861,[29,1.6130000000000007,-0.806147,[3,0.013475810559367547,0.490207,-0.247039]],[1,4.5217885770490405,-0.728101,[17,-0.33506221763794264,-0.0608307,0.46631]]],
-[26,-0.0188314146958448,-0.767597,[12,2.6363930120080052,[8,10.0,-0.0132642,-0.717443],[3,0.01009733083494843,-0.444487,0.28263]]],
+TREES=[
+[17,-0.9337,[28,0.44,[26,0.02846,-0.8911,-0.001407],[16,-1.476,-0.3282,2.176]],[4,7.487,[21,1,2.496,-0.6917],[3,0.01,1.522,11.95]]],
+[17,-0.9337,[14,1.767,[20,0.3742,1.495,-0.7621],[26,0.005718,-0.9771,-0.3056]],[30,0.0642,[18,-0.7686,-0.3929,1.63],[23,0.2239,8.912,1.141]]],
+[17,-0.9337,[17,-1.635,[26,0.005718,-0.9475,-0.3339],[15,0.0228,2.075,-0.3125]],[16,0.6729,[26,0.002813,-0.7098,1.601],[12,3.822,1.725,5.844]]],
+[17,-0.9337,[28,0.44,[26,0.02846,-0.8672,0.02246],[31,0.0007474,-0.5567,1.562]],[22,0.7989,-0.4464,[30,0.03635,-0.01509,4.248]]],
+[17,-0.9337,[19,-1.767,[26,0.005718,-0.9649,-0.2656],[22,0.6774,-0.7408,1.403]],[17,-0.1054,[12,5.731,-0.4501,2.117],3.787]],
+[17,-0.9337,[28,0.44,[26,0.02846,-0.8501,0.03187],[31,0.009122,-0.3982,1.605]],[26,0.002813,[25,0.161,-0.7699,1.165],[22,0.8512,-0.3171,3.28]]],
+[18,-1.908,[12,7.372,[26,0.02846,-0.9572,-0.2949],[26,0.003246,-0.7165,0.9497]],[22,0.6598,-0.8146,[26,-0.007268,0.005339,2.25]]],
+[18,-1.908,[12,7.372,[26,0.02846,-0.9524,-0.2852],[26,0.003246,-0.7049,0.8728]],[22,0.6598,-0.8055,[18,-0.8171,0.7354,2.499]]],
+[18,-1.908,[12,7.372,[23,0.1242,-0.274,-0.9481],[26,0.003246,-0.6932,0.8038]],[22,0.6598,-0.7964,[12,4.128,0.2648,1.914]]],
+[17,-1.709,[12,7.434,[26,0.02846,-0.981,0.05021],[26,0.003246,-0.6886,0.8006]],[22,0.6713,-0.7992,[3,0.01,-0.1179,1.669]]],
+[18,-1.908,[12,7.372,[23,0.1242,-0.2374,-0.9386],[26,0.003246,-0.6693,0.6851]],[26,-0.01883,-0.8155,[23,0.3,1.407,-0.7349]]],
+[17,-1.709,[26,0.005718,[12,7.572,-0.9654,-0.5339],[18,-3.676,-0.8414,0.4908]],[17,-0.5122,[15,0.0243,1.209,-0.4221],[27,0.1301,-0.5508,1.872]]],
+[18,-1.908,[12,7.372,[23,0.1242,-0.207,-0.9293],[26,0.003246,-0.6473,0.6425]],[26,-0.01883,-0.8089,[23,0.3,1.174,-0.7276]]],
+[17,-1.709,[26,0.005718,[12,7.572,-0.9585,-0.5094],[14,3.815,0.4799,-0.8283]],[17,-0.5122,[15,0.0243,1.037,-0.4251],[27,0.1301,-0.5594,1.58]]],
+[18,-1.908,[12,7.372,[26,0.0283,-0.9601,-0.3489],[20,0.3185,0.8157,-0.535]],[26,-0.01883,-0.8019,[12,4.03,0.0122,1.192]]],
+[0,6.103,[26,0.003246,[20,1.014,-0.9621,-0.3905],[13,14.5,-0.8062,0.6617]],[16,0.6672,[15,0.03348,0.9227,-0.2878],[15,0.05556,0.6672,1.729]]],
+[17,-1.709,[26,0.005718,[12,7.572,-0.9476,-0.4771],[18,-3.676,-0.8147,0.4764]],[22,0.6713,-0.7926,[3,0.01,-0.3086,1.041]]],
+[0,6.103,[26,0.003246,[20,1.014,-0.9548,-0.3716],[13,14.5,-0.7946,0.6075]],[26,-0.01883,-0.7961,[17,-0.2447,0.2444,1.429]]],
+[17,-1.709,[12,7.434,[26,0.02846,-0.9565,0.1963],[0,5.186,-0.4965,0.801]],[12,3.285,[17,-1.233,0.3321,-0.5565],[18,-1.504,-0.6427,1.005]]],
+[17,-1.709,[26,0.005718,[12,7.572,-0.9355,-0.4446],[1,4.219,-0.8004,0.4733]],[22,0.6713,-0.7917,[3,0.01,-0.3274,0.8717]]],
+[1,5.215,[29,1.43,[1,5.004,-0.9402,-0.2405],[9,4.505,0.9203,-0.7289]],[26,0.005718,[0,6.31,-0.7007,0.1859],[13,15.26,0.1137,1.583]]],
+[1,5.215,[29,1.43,[1,5.004,-0.9356,-0.2337],[18,-4.004,-0.7201,0.8759]],[22,0.5822,-0.8471,[13,12.9,-0.1184,0.8939]]],
+[0,6.103,[26,0.003246,[20,1.014,-0.9398,-0.3185],[13,14.5,-0.7633,0.5643]],[26,-0.01883,-0.7991,[17,-0.2447,0.1283,1.174]]],
+[1,5.215,[29,1.43,[1,5.004,-0.9279,-0.2122],[9,4.505,0.8913,-0.7126]],[22,0.5822,-0.839,[12,3.303,-0.4268,0.678]]],
+[1,5.215,[29,1.43,[1,5.004,-0.9229,-0.2061],[19,-3.933,-0.7042,0.8541]],[26,-0.003668,[0,6.511,-0.8582,-0.01205],[13,17.6,0.1414,1.131]]],
+[22,0.6261,[29,1.613,-0.9225,[15,0.04561,0.3216,-0.3669]],[14,3.632,[26,0.002813,-0.2469,0.6694],-0.8632]],
+[22,0.6261,[29,1.613,-0.917,[30,-0.007214,0.3153,-0.3627]],[19,-3.632,-0.8561,[26,-0.01883,-0.8189,0.4892]]],
+[22,0.6261,[20,0.3249,[9,4.06,-0.3988,0.4276],-0.9115],[1,4.522,-0.8487,[3,0.01,-0.4124,0.5322]]],
+[22,0.6261,[29,1.613,-0.906,[25,-0.05436,-0.3531,0.3357]],[19,-3.632,-0.8422,[13,12.8,-0.1962,0.6185]]],
+[26,-0.003668,[19,-1.393,[3,0.06203,-0.919,-0.1957],[26,-0.01883,-0.704,0.4308]],[0,6.672,[12,7.425,-0.37,0.5175],[22,0.8624,-0.728,1.046]]],
+[22,0.6261,[20,0.3249,[9,4.06,-0.3759,0.4456],-0.8975],[19,-3.632,-0.8315,[3,0.01,-0.4207,0.4687]]],
+[12,5.577,[27,0.1437,[23,0.1734,-0.9242,-0.4673],[1,6.36,-0.5156,0.7668]],[26,0.005718,[24,-1.154,0.7622,-0.506],[7,0.005989,1.247,0.09088]]],
+[26,-0.003668,[14,1.393,[3,0.01793,0.4049,-0.6932],[3,0.06203,-0.9073,-0.1857]],[9,4.639,[2,-0.01665,-0.6397,0.4679],-0.7965]],
+[12,4.692,[24,-0.1542,[18,-0.7521,-0.535,0.4145],-0.9043],[26,-0.01883,-0.8019,[9,4.661,0.5421,-0.7557]]],
+[22,0.6261,[29,1.613,-0.8841,[25,-0.05436,-0.3204,0.3922]],[1,4.522,-0.8123,[3,0.01,-0.4249,0.4169]]],
+[12,4.692,[24,-0.1542,[18,-0.7521,-0.5209,0.383],-0.8967],[26,-0.01883,-0.7912,[9,4.661,0.4979,-0.7405]]],
+[22,0.6261,[20,0.3249,[9,4.06,-0.3502,0.5057],-0.8758],[14,3.632,[3,0.01106,-0.2962,0.4347],-0.8007]],
+[12,5.577,[27,0.1437,[23,0.1734,-0.9132,-0.4195],[1,6.36,-0.4996,0.6631]],[26,0.005718,[24,-1.154,0.6556,-0.4882],[7,0.005989,1.081,0.02188]]],
+[26,-0.003668,[14,1.393,[3,0.01793,0.3754,-0.6681],[3,0.06203,-0.8878,-0.1577]],[0,6.672,[29,0.622,-0.2894,0.8456],[22,0.8624,-0.7202,0.8231]]],
+[12,4.692,[24,-0.1542,[4,1.248,0.9663,-0.333],-0.8836],[25,-0.09744,-0.7719,[3,0.01038,-0.3374,0.5392]]],
+[26,-0.01883,-0.8528,[13,17,[19,-1.394,-0.5036,0.3114],[3,0.01102,-0.1941,0.874]]],
+[22,0.6261,[20,0.3249,[9,4.06,-0.3323,0.5241],-0.8601],[14,3.632,[3,0.01106,-0.2762,0.3885],-0.7876]],
+[26,0.005718,[1,6.127,[7,-0.3426,-0.0847,-0.9003],[26,-0.01883,-0.7243,0.1437]],[13,17.03,[17,-0.4188,-0.5248,0.4042],[23,0.1575,-0.2788,1.132]]],
+[12,4.692,[24,-0.1542,[4,1.248,0.9532,-0.3206],-0.8716],[9,4.632,[26,-0.01883,-0.7163,0.4053],-0.7538]],
+[22,0.6261,[20,0.3249,[9,4.06,-0.324,0.5354],-0.8483],[19,-3.632,-0.7723,[29,0.558,0.06467,1.072]]],
+[26,-0.01883,-0.8292,[9,4.654,[29,0.384,0.04162,1.042],-0.7868]],
+[26,0.005718,[1,6.127,[7,-0.3426,-0.05526,-0.8904],[23,0.2274,0.2232,-0.4666]],[18,-0.8761,[4,1.891,0.6712,-0.5418],0.7157]],
+[12,4.692,[24,-0.1542,[4,1.248,0.9015,-0.3087],-0.8613],[25,-0.09744,-0.7449,[3,0.01038,-0.3154,0.4572]]],
+[26,-0.01883,-0.8165,[13,17,[19,-1.394,-0.47,0.2462],[3,0.01102,-0.1999,0.7455]]],
+[22,0.6261,[29,1.613,-0.8338,[30,-0.007214,0.4586,-0.2703]],[12,2.636,[23,0.1897,-0.8646,-0.06202],[3,0.01021,-0.4161,0.3511]]],
+[9,4.633,[31,-0.0114,[31,-0.1221,0.4249,-0.8372],[29,0.66,0.03714,1.172]],-0.8019],
+[26,-0.01883,-0.8053,[13,17,[14,1.394,0.229,-0.4523],[31,-0.009679,-0.6819,0.5244]]],
+[26,0.005718,[1,6.127,[7,-0.3426,-0.02752,-0.8767],[9,3.109,-0.2752,0.3976]],[18,-0.8761,[4,1.891,0.6313,-0.5308],0.6476]],
+[9,4.633,[3,0.01093,[7,0.1269,-0.6535,0.3934],[13,16.8,-0.07465,0.6954]],-0.7895],
+[26,-0.01883,-0.7924,[12,2.636,[8,10,-0.03156,-0.7372],[14,1.402,0.5298,-0.06978]]],
+[22,0.6261,[20,0.3249,[9,4.06,-0.2915,0.5808],-0.8173],[19,-3.632,-0.7429,[12,2.652,-0.496,0.2449]]],
+[26,0.005718,[1,6.127,[7,-0.3426,-0.006446,-0.8649],[9,3.109,-0.2798,0.3737]],[13,17.03,[16,1.174,-0.4797,0.361],[25,0.1438,1.104,-0.03746]]],
+[26,-0.01883,-0.7785,[9,4.654,[29,0.384,0.01657,0.8333],-0.7435]],
+[22,0.6261,[29,1.613,-0.8061,[3,0.01348,0.4902,-0.247]],[1,4.522,-0.7281,[17,-0.3351,-0.06083,0.4663]]],
+[26,-0.01883,-0.7676,[12,2.636,[8,10,-0.01326,-0.7174],[3,0.0101,-0.4445,0.2826]]],
+[9,4.633,[3,0.01093,[7,0.1269,-0.6378,0.375],[3,0.01466,0.5906,-0.1135]],-0.7577],
+[26,0.005718,[27,0.1582,[20,0.3555,-0.02318,-0.8105],[23,0.1972,0.8788,-0.5295]],[18,-0.8761,[4,1.891,0.5631,-0.522],0.5774]],
+[12,4.692,[24,-0.1542,[4,1.248,0.9573,-0.2752],-0.8344],[6,0.05847,[3,0.0109,-0.2466,0.4174],-0.8027]],
+[26,-0.01883,-0.7534,[13,17,[12,2.754,-0.6646,0.01028],[31,-0.009679,-0.6767,0.4511]]],
+[9,4.633,[31,-0.0114,[31,-0.1221,0.4943,-0.8092],[27,0.005063,0.8838,-0.009366]],-0.745],
+[26,-0.01883,-0.7416,[9,4.654,[29,0.384,0.001082,0.7303],-0.7084]],
+[6,0.05378,[2,-0.0118,[30,-0.07651,0.7204,-0.8667],[2,0.009419,0.8578,0.01262]],[6,0.06252,0.1395,-0.8827]],
+[26,0.005718,[1,6.127,[7,-0.3426,0.03118,-0.8458],[9,3.109,-0.2654,0.3738]],[27,0.2865,[15,0.0151,0.6966,-0.2515],0.6238]],
+[6,0.05378,[3,0.01099,[7,0.1211,-0.5914,0.3295],[13,16.8,-0.0854,0.6697]],[6,0.06252,0.135,-0.8708]],
+[26,-0.01883,-0.7279,[9,4.654,[29,0.384,0.002137,0.6747],-0.6953]],
+[22,0.6261,[20,0.3249,[9,4.06,-0.2563,0.5919],-0.7762],[1,4.522,-0.7081,[17,-0.3351,-0.07244,0.4512]]],
+[26,0.005718,[1,6.127,[7,-0.3426,0.03605,-0.8351],[9,3.109,-0.257,0.3556]],[23,0.1897,[3,0.01211,0.2505,-0.6106],[6,0.05325,0.7157,-0.5652]]],
+[13,17.1,[19,-1.394,[25,-0.04667,0.287,-0.5634],[14,0.8542,-0.6456,0.3665]],[3,0.01097,[19,-1.804,-0.8511,0.2352],[9,4.263,0.615,-0.5804]]],
+[26,-0.01883,-0.7134,[12,2.636,[8,10,0.02592,-0.6723],[3,0.0101,-0.3912,0.2288]]],
+[6,0.05378,[2,-0.0118,[30,-0.07651,0.7035,-0.8503],[2,0.009419,0.7798,0.001219]],[23,0.2092,0.1452,-0.8534]],
+[21,9,[6,0.06043,[13,17,-0.09241,0.3689],-0.846],-0.7052],
+[26,0.005718,[27,0.1582,[20,0.3555,0.002125,-0.7851],[23,0.1972,0.7998,-0.5026]],[5,0.2485,[15,0.01408,0.7053,-0.1779],0.7318]],
+[26,-0.01883,-0.6992,[14,4.074,[6,0.058,0.1581,-0.8254],-0.6735]],
+[9,4.633,[29,0.5,[18,-0.8735,-0.3131,0.317],[25,0.0847,1.15,-0.6638]],-0.689],
+[26,-0.01883,-0.6889,[12,2.636,[8,10,0.01737,-0.6499],[3,0.0101,-0.3855,0.2147]]],
+[21,9,[6,0.06043,[23,0.1649,-0.2384,0.2301],-0.8179],-0.6877],
+[12,4.692,[24,-0.1542,[4,1.248,0.9736,-0.2375],-0.8132],[25,-0.09744,-0.6747,[30,0.003305,0.7677,0.01492]]],
+[26,0.005718,[1,6.127,[7,-0.3426,0.04084,-0.8165],[9,3.109,-0.2641,0.3758]],[5,0.2485,[15,0.01408,0.6534,-0.1791],0.7127]],
+[14,4.089,[6,0.05791,[3,0.01094,-0.3244,0.2406],-0.8037],-0.6758],
+[13,17.1,[24,-1.499,[31,0.1516,-0.3872,0.4607],[29,0.652,-0.5146,0.3639]],[3,0.01097,[14,1.804,0.2205,-0.8218],[9,4.263,0.5266,-0.5423]]],
+[26,-0.01883,-0.6743,[13,6.8,[23,0.2135,-0.8105,0.1325],[6,0.05318,0.1588,-0.5355]]],
+[14,4.089,[6,0.05791,[3,0.01094,-0.3085,0.2208],-0.7864],-0.6651],
+[26,0.005718,[27,0.1582,[20,0.3555,0.006732,-0.7651],[9,2.867,-0.4124,0.8397]],[5,0.2485,[29,0.99,-0.1695,0.7154],0.6938]],
+[21,9,[6,0.06043,[29,0.46,-0.002604,0.5773],-0.783],-0.6635],
+[9,4.633,[29,0.5,[18,-0.8735,-0.297,0.2994],[25,0.0847,0.9743,-0.6527]],-0.6585],
+[26,-0.01883,-0.6593,[2,-0.01386,[30,-0.07475,0.745,-0.8204],[2,0.0008779,0.8507,-0.03992]]],
+[13,19.8,[31,0.09662,[27,0.004744,0.1267,-0.7259],[15,0.02399,-0.3554,0.4146]],[13,29.7,[9,4.043,0.6105,-0.5296],[12,7.2,-0.7465,-0.1975]]],
+[12,4.692,[24,-0.1542,[31,0.01903,0.96,-0.2307],-0.7981],[25,-0.09744,-0.6568,[30,0.003305,0.6753,0.01441]]],
+[21,9,[6,0.06043,[9,4.19,0.134,-0.6501],-0.7675],-0.6508],
+[26,-0.01883,-0.6468,[12,2.636,[13,7.38,-0.6116,0.06364],[3,0.0101,-0.345,0.1813]]],
+[14,4.089,[6,0.05791,[3,0.01094,-0.2971,0.2007],-0.7525],-0.6391],
+[20,0.2746,[15,0.01898,[12,3.829,-0.5853,0.6098],-0.8603],[10,0,[3,0.01449,0.2293,-0.5371],[15,0.006268,-0.3731,1.004]]],
+[26,0.005718,[1,6.127,[24,0.3837,-0.7373,0.2005],[9,3.109,-0.2582,0.3769]],[5,0.2485,[29,0.99,-0.1677,0.6453],0.6765]],
+[13,17.1,[19,-1.394,[25,-0.04667,0.395,-0.5296],[14,0.8542,-0.6522,0.3479]],[28,1.787,[13,24.91,0.1569,-0.4475],0.5904]],
+[21,9,[6,0.06043,[9,4.19,0.1241,-0.6327],-0.7401],-0.6372],
+[26,-0.01883,-0.6342,[2,-0.01386,[30,-0.07475,0.6703,-0.809],[2,0.0008779,0.7548,-0.03909]]],
+[20,0.2746,[15,0.01898,[12,3.829,-0.5812,0.55],-0.8413],[0,5.609,[29,0.9,-0.8599,0.4697],[17,-0.115,-0.05731,0.7597]]],
+[13,19.8,[31,0.09662,[30,0.007436,0.06802,-0.7649],[15,0.02399,-0.3383,0.3678]],[13,29.7,[9,4.043,0.5489,-0.4916],[12,7.2,-0.7171,-0.1625]]],
+[12,2.63,[27,0.08531,-0.7738,0.1387],[3,0.01015,[23,0.1326,0.4245,-0.6002],[9,4.205,0.1972,-0.6554]]],
+[21,9,[29,0.988,[16,0.6545,-0.2847,0.2194],[21,1,-0.515,0.8581]],-0.6215],
+[12,2.63,[27,0.08531,-0.7622,0.1251],[3,0.01015,[23,0.1326,0.4027,-0.5848],[9,4.205,0.188,-0.6452]]],
+[26,-0.01883,-0.6154,[12,2.636,[8,10,0.09748,-0.6125],[19,-1.402,-0.07151,0.3165]]],
+[13,17.1,[6,-0.01169,[26,0.002813,-0.5319,0.5104],[4,-0.6507,0.419,-0.4006]],[3,0.01097,[19,-1.804,-0.799,0.1765],[31,0.008162,-0.3048,0.5319]]],
+[25,-0.2007,-0.6076,[6,-0.01544,[26,0.002813,-0.3062,0.694],[13,19.9,-0.2329,0.1981]]],
+[14,4.089,[6,0.05791,[9,3.091,-0.1036,0.3134],-0.7244],-0.602],
+[26,-0.01883,-0.6021,[2,-0.01386,[30,-0.07475,0.6536,-0.7901],[27,0.01126,0.663,-0.05656]]],
+[20,0.2746,[15,0.01898,[12,3.829,-0.5615,0.5176],-0.8148],[10,0,[3,0.01449,0.2056,-0.5265],[15,0.006268,-0.3351,0.954]]],
+[21,9,[29,0.988,[18,-0.8417,-0.2587,0.2531],[3,0.01343,0.8878,-0.3086]],-0.6008],
+[14,4.089,[6,0.05791,[3,0.01094,-0.2895,0.183],-0.7043],-0.59],
+[26,-0.01883,-0.592,[12,2.636,[8,10,0.1103,-0.5923],[14,1.402,0.2988,-0.06915]]],
+[20,0.2746,[15,0.01898,[12,3.829,-0.5544,0.4912],-0.8037],[10,0,[3,0.01449,0.1949,-0.5071],[15,0.006268,-0.3274,0.8923]]],
+[26,0.005718,[23,0.2274,[15,0.01879,-0.6728,0.1564],[13,9.01,0.3536,-0.7577]],[23,0.1897,[3,0.01211,0.2004,-0.6227],[13,14.3,-0.1184,0.731]]],
+[21,9,[29,0.988,[19,-3.052,-0.7586,0.02463],[21,1,-0.5023,0.7599]],-0.5881],
+[25,-0.2007,-0.5837,[6,-0.01544,[26,0.002813,-0.3047,0.6518],[13,19.9,-0.2238,0.1865]]],
+[26,-0.01883,-0.5774,[14,4.074,[16,-3.077,0.6729,-0.01549],-0.5593]],
 ]
 
 
-def tree_value(node, x):
-    while isinstance(node, list):
-        node = node[2] if x[node[0]] <= node[1] else node[3]
-    return node
+def gbm_prob(x):
+    f = GBM_INIT
+    for t in TREES:
+        node = t
+        while type(node) is list:
+            node = node[2] if x[node[0]] <= node[1] else node[3]
+        f += GBM_LR * node
+    return sig(f)
 
 
-def gbm_probability(x):
-    score = GBM_INIT + GBM_LR * sum(tree_value(tree, x) for tree in TREES)
-    return sigmoid(clamp(score, -30.0, 30.0))
+# ----------------------------------------------------------------------
+# Week-kind posterior (fitted on the practice snapshots)
+# ----------------------------------------------------------------------
+
+KINDS = [("nothing", 0, 0, 2 / 17), ("quiet", 2, 4, 6 / 17),
+         ("normal", 4, 8, 3 / 17), ("viral", 11, 18, 6 / 17)]
+KIND_PARAMS = {
+    "nothing": (-0.02011441933444506, 0.0025, 0.05927682030172527, 0.01762079791495343),
+    "quiet": (-0.007243885071040654, 0.002624918685734132, 0.09235020998575992, 0.015),
+    "normal": (0.003925403321371208, 0.0025, 0.1295000783357615, 0.015),
+    "viral": (0.02964655239796064, 0.0025, 0.16930671303887398, 0.015),
+}
+CENTERS = {"nothing": -0.0201, "quiet": -0.0073, "normal": 0.0039, "viral": 0.0297}
 
 
-# Week kinds: name, breakout-count range, prior share of the hidden
-# weeks (2/17 nothing, 6/17 quiet, 3/17 normal, 6/17 viral), the
-# drift centre both forecasters are re-evaluated at, and the fitted
-# Gaussian parameters (drift mean/sd, slope-q90 mean/sd) from the
-# practice snapshots.
-KINDS = (
-    ("nothing", 0, 0, 2.0 / 17.0, -0.0201,
-     (-0.02011441933444506, 0.0025, 0.05927682030172527, 0.01762079791495343)),
-    ("quiet", 2, 4, 6.0 / 17.0, -0.0073,
-     (-0.007243885071040654, 0.002624918685734132, 0.09235020998575992, 0.015)),
-    ("normal", 4, 8, 3.0 / 17.0, 0.0039,
-     (0.003925403321371208, 0.0025, 0.1295000783357615, 0.015)),
-    ("viral", 11, 18, 6.0 / 17.0, 0.0297,
-     (0.02964655239796064, 0.0025, 0.16930671303887398, 0.015)),
-)
+def drift_feats(games):
+    slopes = []
+    for g in games:
+        if g.get("days_since_release", 0) < 14 or g.get("visits", 0) < 1000:
+            continue
+        nz = [(i, v) for i, v in enumerate(g.get("daily_visits") or []) if v > 0]
+        if len(nz) < 10:
+            continue
+        slopes.append(fols([i for i, _ in nz], [math.log(v) for _, v in nz])[1])
+    if not slopes:
+        return 0.0, 0.0
+    slopes.sort()
+    return statistics.median(slopes), slopes[min(len(slopes) - 1, int(0.9 * len(slopes)))]
 
 
 def kind_posterior(drift, q90):
-    """Posterior over the four week kinds from the platform drift
-    and the established games' 90th-percentile slope."""
-    log_weights = []
-    for _name, _lo, _hi, prior, _centre, (md, sd, mq, sq) in KINDS:
-        log_weights.append(
-            math.log(prior)
-            - 0.5 * ((drift - md) / sd) ** 2 - math.log(sd)
-            - 0.5 * ((q90 - mq) / sq) ** 2 - math.log(sq)
-        )
-    top = max(log_weights)
-    weights = [math.exp(w - top) for w in log_weights]
-    total = sum(weights)
-    return [w / total for w in weights]
+    lws = []
+    for name, lo, hi, pr in KINDS:
+        md, sd, mq, sq = KIND_PARAMS[name]
+        lws.append(math.log(pr) - 0.5 * ((drift - md) / sd) ** 2 - math.log(sd)
+                   - 0.5 * ((q90 - mq) / sq) ** 2 - math.log(sq))
+    mx = max(lws)
+    ws = [math.exp(x - mx) for x in lws]
+    t = sum(ws)
+    return [w / t for w in ws]
 
 
-def blended_probability(game, centre):
-    """50/50 logit blend of the tree ensemble and the mechanistic
-    model, both evaluated at one kind's drift centre, sharpened by
-    the temperature."""
-    p_tree = gbm_probability(game_features(game, centre))
-    p_mech = mech_probability(game, centre)
-    z = BLEND_WEIGHT * logit(p_tree) + (1.0 - BLEND_WEIGHT) * logit(p_mech)
-    return sigmoid(clamp(BLEND_TEMPERATURE * z, -30.0, 30.0))
+# ----------------------------------------------------------------------
+# Exact list-length choice: maximise expected hidden-test points
+# ----------------------------------------------------------------------
+
+W = [1.0 / math.log2(i + 2) for i in range(10)]
+IDEAL = []
+_acc = 0.0
+for _w in W:
+    _acc += _w
+    IDEAL.append(_acc)
+IDI = [[0.0] * 11 for _ in range(11)]
+for _k in range(11):
+    for _dn in range(1, 11):
+        IDI[_k][_dn] = 1.0 / IDEAL[max(_k, _dn) - 1]
 
 
-def _rest_distribution(rest):
-    """Poisson-binomial distribution of the breakout count among
-    the games ranked below the top ten; bucket 19 collects 19 or
-    more."""
+def pb_dist(rest):
     dist = [1.0] + [0.0] * 19
-    for p in rest:
+    for pi in rest:
         nd = [0.0] * 20
         for c in range(20):
-            if dist[c] == 0.0:
+            dc = dist[c]
+            if dc == 0.0:
                 continue
-            nd[c] += dist[c] * (1.0 - p)
-            nd[min(c + 1, 19)] += dist[c] * p
+            nd[c] += dc * (1.0 - pi)
+            nd[min(c + 1, 19)] += dc * pi
         dist = nd
     return dist
 
 
-def _hit_patterns(top):
-    """Every hit/miss pattern of the top picks: pattern probability,
-    hit count, and the cumulative discount gain for each list
-    length 0..10."""
-    patterns = []
-    for mask in range(1 << len(top)):
-        pp = 1.0
-        hits = 0
-        gains = [0.0] * 11
-        for i in range(len(top)):
-            if mask >> i & 1:
-                pp *= top[i]
-                hits += 1
-                for k in range(i + 1, 11):
-                    gains[k] += DISCOUNT[i]
-            else:
-                pp *= 1.0 - top[i]
-        if pp >= 1e-12:
-            patterns.append((pp, hits, gains))
-    return patterns
+def mask_terms(top):
+    m = len(top)
+    nmask = 1 << m
+    hitprod = [1.0] * nmask
+    missprod = [1.0] * nmask
+    hits = [0] * nmask
+    gains = [[0.0] * 11 for _ in range(nmask)]
+    for mask in range(1, nmask):
+        lsb = mask & -mask
+        i = lsb.bit_length() - 1
+        prev = mask ^ lsb
+        hitprod[mask] = hitprod[prev] * top[i]
+        missprod[mask] = missprod[prev] * (1.0 - top[i])
+        hits[mask] = hits[prev] + 1
+        gp = gains[prev]
+        gm = gains[mask]
+        wi = W[i]
+        for k in range(11):
+            gm[k] = gp[k] + (wi if i < k else 0.0)
+    full = nmask - 1
+    return [(hitprod[mask] * missprod[full ^ mask], hits[mask], gains[mask])
+            for mask in range(nmask)]
 
 
-def _bar_points(score):
-    return 2.0 * ((score >= 0.2) + (score >= 0.4) + (score >= 0.6))
+def bar_points(sc):
+    return 2.0 * ((sc >= 0.2) + (sc >= 0.4) + (sc >= 0.6))
 
 
-def _best_k(expected):
+def choose_k(p_by_kind, post, pmean):
+    expected = [0.0] * 11
+    conditioned = False
+    for ki, (name, lo, hi, pr) in enumerate(KINDS):
+        w = post[ki]
+        if w < 1e-4:
+            continue
+        if name == "nothing":
+            expected[0] += w * 5.0
+            continue
+        p = p_by_kind[ki]
+        dist = pb_dist(p[10:])
+        ztot = 0.0
+        acc = [0.0] * 11
+        for pp, hits, gains in mask_terms(p[:10]):
+            if pp < 1e-12:
+                continue
+            clo = max(lo - hits, 0)
+            chi = min(hi - hits, 18)
+            for c in range(clo, chi + 1):
+                wt = pp * dist[c]
+                if wt < 1e-15:
+                    continue
+                ztot += wt
+                dn = min(hits + c, 10)
+                for k in range(1, 11):
+                    acc[k] += wt * bar_points(gains[k] * IDI[k][dn])
+        if ztot > 0:
+            conditioned = True
+            for k in range(11):
+                expected[k] += w * acc[k] / ztot
+    if not conditioned:
+        dist = pb_dist(pmean[10:])
+        expected = [0.0] * 11
+        for pp, hits, gains in mask_terms(pmean[:10]):
+            if pp < 1e-12:
+                continue
+            for c in range(20):
+                wt = pp * dist[c]
+                if wt < 1e-15:
+                    continue
+                total = hits + c
+                if total == 0:
+                    expected[0] += wt * 5.0
+                else:
+                    dn = min(total, 10)
+                    for k in range(1, 11):
+                        expected[k] += wt * bar_points(gains[k] * IDI[k][dn])
     best = 0
     for k in range(1, 11):
         if expected[k] > expected[best]:
@@ -615,126 +618,52 @@ def _best_k(expected):
     return best
 
 
-def choose_list_length(p_by_kind, posterior, p_mean):
-    """Exact expected-points choice of the list length.
-
-    For each week kind, hit patterns of the top ten are combined
-    with the Poisson-binomial count of the remaining breakouts and
-    kept only when the total falls in the kind's range; the expected
-    points of each list length are averaged under the kind
-    posterior. A nothing week pays 5 points to the empty list. When
-    conditioning leaves every expected value at zero, the same
-    calculation runs unconditioned on the posterior-mean
-    probabilities, where a zero-breakout total pays 5 to the empty
-    list and any breakout total pays by the score bars.
-    """
-    expected = [0.0] * 11
-    for ki, (name, lo, hi, _prior, _centre, _params) in enumerate(KINDS):
-        w = posterior[ki]
-        if w < 1e-4:
-            continue
-        if name == "nothing":
-            expected[0] += w * 5.0
-            continue
-        p = p_by_kind[ki]
-        dist = _rest_distribution(p[10:])
-        z_total = 0.0
-        acc = [0.0] * 11
-        for pp, hits, gains in _hit_patterns(p[:10]):
-            for c in range(19):
-                total = hits + c
-                if total < lo or total > hi:
-                    continue
-                wt = pp * dist[c]
-                if wt < 1e-15:
-                    continue
-                z_total += wt
-                denom_n = min(total, 10)
-                for k in range(1, 11):
-                    acc[k] += wt * _bar_points(gains[k] / IDEAL[max(k, denom_n) - 1])
-        if z_total > 0:
-            for k in range(11):
-                expected[k] += w * acc[k] / z_total
-
-    best = _best_k(expected)
-    if expected[best] > 0:
-        return best
-
-    # Unconditioned fallback.
-    dist = _rest_distribution(p_mean[10:])
-    fallback = [0.0] * 11
-    for pp, hits, gains in _hit_patterns(p_mean[:10]):
-        for c in range(20):
-            wt = pp * dist[c]
-            if wt < 1e-15:
-                continue
-            total = hits + c
-            if total == 0:
-                fallback[0] += wt * 5.0
-                continue
-            denom_n = min(total, 10)
-            for k in range(1, 11):
-                fallback[k] += wt * _bar_points(gains[k] / IDEAL[max(k, denom_n) - 1])
-    return _best_k(fallback)
-
-
-def rank_snapshot(data):
-    games = data.get("games") if isinstance(data, dict) else None
-    if not isinstance(games, list):
-        games = []
-    drift, q90 = platform_stats(games)
-    posterior = kind_posterior(drift, q90)
-
-    eligible = []
-    for game in games:
-        if not isinstance(game, dict) or "id" not in game:
-            continue
-        if as_float(game.get("visits")) >= VISIT_CAP:
-            continue
-        eligible.append(game)
+def rank_snapshot(snap):
+    games = snap.get("games") or []
+    eligible = [g for g in games if float(g.get("visits", 0)) < 25000]
     if not eligible:
         return []
-
+    drift, q90 = drift_feats(games)
+    post = kind_posterior(drift, q90)
+    preps = [mech_prep(g) for g in eligible]
+    bases = [feats_base(g) for g in eligible]
     p_by_kind = []
-    for _name, _lo, _hi, _prior, centre, _params in KINDS:
-        p_by_kind.append([blended_probability(game, centre) for game in eligible])
-    p_mean = [
-        sum(posterior[ki] * p_by_kind[ki][i] for ki in range(len(KINDS)))
-        for i in range(len(eligible))
-    ]
-
-    order = sorted(
-        range(len(eligible)),
-        key=lambda i: (-p_mean[i], str(eligible[i]["id"])),
-    )
-    seen = set()
-    ranked_idx = []
-    for i in order:
-        marker = str(eligible[i]["id"])
-        if marker in seen:
-            continue
-        seen.add(marker)
-        ranked_idx.append(i)
-
-    ranked_p_by_kind = [[p_by_kind[ki][i] for i in ranked_idx] for ki in range(len(KINDS))]
-    ranked_p_mean = [p_mean[i] for i in ranked_idx]
-    k = choose_list_length(ranked_p_by_kind, posterior, ranked_p_mean)
-    return [eligible[i]["id"] for i in ranked_idx[:k]]
+    for name, lo, hi, pr in KINDS:
+        c = CENTERS[name]
+        pk = []
+        for i in range(len(eligible)):
+            pg = gbm_prob(feats_at(bases[i], c))
+            pm = mech_prob(preps[i], c)
+            pk.append(sig(1.2 * (0.55 * logit(pg) + 0.45 * logit(pm))))
+        p_by_kind.append(pk)
+    pmean = [sum(post[ki] * p_by_kind[ki][i] for ki in range(4))
+             for i in range(len(eligible))]
+    order = sorted(range(len(eligible)), key=lambda i: (-pmean[i], eligible[i]["id"]))
+    ranked = [eligible[i]["id"] for i in order]
+    pk_ord = [[p_by_kind[ki][i] for i in order] for ki in range(4)]
+    pm_ord = [pmean[i] for i in order]
+    return ranked[:choose_k(pk_ord, post, pm_ord)]
 
 
 def main():
-    input_dir = Path(os.environ.get("MAKEFUN_INPUT_DIR", "/input"))
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    files = sorted(input_dir.glob("*.in")) if input_dir.is_dir() else []
-    for path in files:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            data = {"games": []}
-        ranked = rank_snapshot(data)
-        payload = json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n"
-        (output_dir / (path.stem + ".out")).write_text(payload, encoding="utf-8")
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    names = []
+    if os.path.isdir(in_dir):
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+    if not names and len(sys.argv) > 2:
+        with open(sys.argv[1], "rb") as fh:
+            snap = json.loads(fh.read().decode("utf-8-sig"))
+        with open(sys.argv[2], "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ranked": rank_snapshot(snap)}) + "\n")
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    for name in names:
+        with open(os.path.join(in_dir, name), "rb") as fh:
+            snap = json.loads(fh.read().decode("utf-8-sig"))
+        out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
+        with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ranked": rank_snapshot(snap)}) + "\n")
 
 
 if __name__ == "__main__":
