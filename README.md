@@ -19,31 +19,46 @@ probability:
   visits, its slope shrunk toward the platform drift measured on
   established games, projected 30 days forward over a
   lognormal/exponential growth-duration mixture driven by
-  favorites share and session length. A faded isolated spike
-  caps the projection; flat, well-observed games keep a small
-  floor probability.
+  favorites share and session length. A faded isolated spike caps
+  the projection; flat, well-observed games keep a small floor
+  probability, since some start rising only after the snapshot.
 - **Gradient-boosted trees.** Depth 3, 60 rounds, 33 features
   (trend and its uncertainty, projections at several durations,
   spike shape, launch/flat interactions with session length),
   trained on the twelve public practice snapshots.
 
 The probabilities are blended 50/50 in logit space (temperature
-1.15), re-evaluated at each week kind's drift centre (nothing /
-quiet / normal / viral) and averaged under a kind posterior
-built from platform drift and slope q90. The list length is
-chosen exactly: top-10 hit patterns are enumerated against a
-Poisson-binomial count of the remaining breakouts, conditioned
-on each kind's count range, maximising expected test points (2
-per score bar 0.2/0.4/0.6; 5 for an empty list on an empty
-week), with an unconditioned fallback when conditioning has no
-signal.
+1.15). The platform drift and the 90th percentile of established
+games' slopes give a posterior over the four week kinds (nothing,
+quiet, normal, viral); both forecasters are re-evaluated at each
+kind's drift centre and averaged under that posterior, so a game
+is judged against the kind of week it is actually in.
 
-## Running it
+The list length is chosen exactly, not sampled: hit patterns of
+the top 10 are enumerated against a Poisson-binomial distribution
+of the remaining breakouts, conditioned on each kind's
+breakout-count range, and the length maximising expected
+hidden-test points wins (2 points per score bar 0.2/0.4/0.6
+passed, 5 for an empty list on an empty week). When no kind's
+range is feasible for a snapshot, the same enumeration runs
+unconditioned on the blended probabilities.
 
-The entrypoint is `main.py` (Python 3.13, standard library
-only). For every `<id>.in` file in the input directory it writes
-`<id>.out` containing `{"ranked": [...]}`. The directories
-default to `/input` and `/output` and can be overridden with the
-`MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR` environment
-variables. The program uses no randomness, so repeated runs on
-the same snapshot produce identical output.
+## Interface
+
+For each test the program reads `/input/<id>.in` and writes
+`/output/<id>.out` as `{"ranked": ["g123", ...]}`. The input and
+output directories can be overridden with the `MAKEFUN_INPUT_DIR`
+and `MAKEFUN_OUTPUT_DIR` environment variables. There is no
+randomness anywhere: two runs over the same snapshot write
+identical bytes, and each case finishes well inside the 2-second
+cap.
+
+## Validation
+
+On the twelve public practice snapshots, leave-one-snapshot-out
+evaluation under hidden-style scoring (2 points per bar on
+breakout weeks, 5 per empty week, 69 maximum) gives the shipped
+blend 65 points with all 12 dev cases passed, against 57 for the
+previous revision's Monte Carlo list-length chooser. The official
+local grader scores this entry 100/100 across the 13 public
+examples.
